@@ -1,3 +1,8 @@
+import csv
+import io
+import re
+import unicodedata
+from collections import Counter
 import streamlit as st
 import pandas as pd
 from datetime import datetime
@@ -22,6 +27,87 @@ def brl(valor):
     return f"-R$ {texto}" if valor < 0 else f"R$ {texto}"
 
 
+def simples(texto):
+    """Maiúsculas e sem acentos, para comparar textos"""
+    t = unicodedata.normalize("NFKD", str(texto))
+    return "".join(c for c in t if not unicodedata.combining(c)).upper().strip()
+
+
+# (nome sugerido, tipo, palavras no extrato, palavras no nome da categoria)
+REGRAS = [
+    ("Alimentação / Mercado", "Despesa", r"PAES|HORTIFRUTI|\bCOOP\b|MERCADO\b|MINIMERCADO|PESCA|PASTELARIA|CHURROS", r"ALIMENT|MERCADO"),
+    ("Transporte", "Despesa", r"POSTO|AUTOPASS|ESTACIONAMENTO|\bUBER\b", r"TRANSP|COMBUST"),
+    ("Saúde / Farmácia", "Despesa", r"DROGA|FARMA", r"SAUDE|FARM"),
+    ("Moradia / Contas da casa", "Despesa", r"CONDOMINIO|\bENEL\b|COMPANHIA DE GAS|TELEFONICA|\bTIM S", r"MORADIA|CASA|CONTAS"),
+    ("Educação", "Despesa", r"FUNIBER|ESCOLA|FACULDADE", r"EDUCA"),
+    ("Tarifas bancárias", "Despesa", r"TARIFA", r"TARIFA|BANC"),
+    ("Outros", "Despesa", r"(?!)", r"OUTROS"),
+    ("Salário", "Receita", r"PROVENTOS|SALARIO", r"SALARIO|PROVENTO"),
+]
+
+
+def ler_extrato_bb(conteudo, nomes_usuarios):
+    """Lê o CSV de conta corrente do Banco do Brasil"""
+    try:
+        texto = conteudo.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texto = conteudo.decode("cp1252")
+    leitor = csv.DictReader(io.StringIO(texto))
+    if not {"Data", "Lançamento", "Detalhes", "Valor"} <= set(leitor.fieldnames or []):
+        raise ValueError("Este arquivo não parece ser o CSV do Banco do Brasil.")
+
+    linhas = []
+    for r in leitor:
+        lancamento, detalhes = r["Lançamento"].strip(), r["Detalhes"].strip()
+        chave = simples(lancamento).replace(" ", "")
+        # Saldos e aplicação/resgate automático não são gasto nem receita
+        if chave.startswith("SALDO") or "RENDEFACIL" in chave:
+            continue
+        valor = float(r["Valor"].replace(".", "").replace(",", "."))
+        data = datetime.strptime(r["Data"], "%d/%m/%Y").date()
+        nome = detalhes
+        achou = re.match(r"(\d{2})/(\d{2}) \d{2}:\d{2} (.*)", detalhes)
+        if achou:  # usa a data real da compra
+            dia, mes, nome = int(achou[1]), int(achou[2]), achou[3]
+            data = data.replace(year=data.year - (mes > data.month), month=mes, day=dia)
+        if not nome or nome.startswith("Cobrança"):
+            nome = lancamento
+
+        obs = ""
+        if "PAGTOCARTAO" in chave:
+            obs = "Pagamento de fatura"
+        elif any(simples(u) in simples(nome) for u in nomes_usuarios):
+            obs = "Transferência entre vocês"
+        linhas.append({"data": data, "descricao": nome.strip(), "valor": abs(valor),
+                       "tipo": "Receita" if valor > 0 else "Despesa",
+                       "texto": f"{lancamento} {nome}", "obs": obs})
+    return linhas
+
+
+def sugerir_categoria(linha, categorias, historico):
+    anterior = historico.get((simples(linha["descricao"]), linha["tipo"]))
+    if anterior:
+        return anterior
+    for _, tipo, no_extrato, no_nome in REGRAS:
+        if tipo == linha["tipo"] and re.search(no_extrato, simples(linha["texto"])):
+            for c in categorias:
+                if c["tipo"] == tipo and re.search(no_nome, simples(c["nome"])):
+                    return c["nome"]
+    return None
+
+
+def buscar_transacoes():
+    """Busca tudo em blocos (o Supabase limita cada resposta)"""
+    todas = []
+    while True:
+        bloco = (supabase.table("transacoes").select("*")
+                 .order("data_transacao", desc=True).order("id")
+                 .range(len(todas), len(todas) + 999).execute().data)
+        todas += bloco
+        if len(bloco) < 1000:
+            return todas
+
+
 @st.cache_resource
 def init_connection():
     url: str = st.secrets["SUPABASE_URL"]
@@ -44,15 +130,21 @@ contas_data = supabase.table("contas_cartoes").select("*").execute().data
 categorias_data = supabase.table("categorias").select("*").execute().data
 
 mapa_usuarios = {u["nome"]: u["id"] for u in usuarios_data}
-mapa_contas = {c["nome"]: c["id"] for c in contas_data}
+donos = {u["id"]: u["nome"] for u in usuarios_data}
+repetidos = Counter(c["nome"] for c in contas_data)
+rotulos_contas = {
+    c["id"]: (f'{c["nome"]} ({donos.get(c.get("dono_id"), "Conjunta").split()[0]})'
+              if repetidos[c["nome"]] > 1 else c["nome"])
+    for c in contas_data
+}
+mapa_contas = {rotulo: id_ for id_, rotulo in rotulos_contas.items()}
+transacoes_data = buscar_transacoes()
 
-aba_lancar, aba_resumo, aba_contas = st.tabs(["Novo lançamento", "Resumo", "Contas e cartões"])
+aba_lancar, aba_importar, aba_resumo, aba_contas = st.tabs(
+    ["Novo lançamento", "Importar", "Resumo", "Contas e cartões"])
 
 # ---------- RESUMO ----------
 with aba_resumo:
-    transacoes_data = (supabase.table("transacoes").select("*")
-                       .order("data_transacao", desc=True).execute().data)
-
     if not transacoes_data:
         st.info("Nenhum lançamento ainda. Use a aba **Novo lançamento** para começar.")
     else:
@@ -60,7 +152,7 @@ with aba_resumo:
         df["data_transacao"] = pd.to_datetime(df["data_transacao"])
         df["valor"] = df["valor"].astype(float)
         df["Quem"] = df["usuario_id"].map({u["id"]: u["nome"] for u in usuarios_data})
-        df["Conta"] = df["conta_id"].map({c["id"]: c["nome"] for c in contas_data})
+        df["Conta"] = df["conta_id"].map(rotulos_contas)
         df["Categoria"] = df["categoria_id"].map({c["id"]: c["nome"] for c in categorias_data})
         df["mes"] = df["data_transacao"].dt.strftime("%Y-%m")
 
@@ -71,9 +163,11 @@ with aba_resumo:
                                 format_func=lambda m: f"{m[5:]}/{m[:4]}")
         escopo_filtro = col_escopo.selectbox("Visão", ["Todos", "Casa/Compartilhado", "Individual"])
 
-        df = df[df["mes"] == mes]
         if escopo_filtro != "Todos":
             df = df[df["escopo"] == escopo_filtro]
+        mes_anterior = str(pd.Period(mes, freq="M") - 1)
+        anterior = df[(df["mes"] == mes_anterior) & (df["tipo"] == "Despesa")]
+        df = df[df["mes"] == mes]
 
         receitas = df.loc[df["tipo"] == "Receita", "valor"].sum()
         despesas = df.loc[df["tipo"] == "Despesa", "valor"].sum()
@@ -95,6 +189,23 @@ with aba_resumo:
                     rotulo = f"{categoria}: {brl(valor_cat)} ({parte:.0%})".replace("$", "\\$")
                     st.progress(min(max(parte, 0.0), 1.0), text=rotulo)
 
+            if not gastos.empty:
+                st.subheader("Onde mais gastou")
+                locais = (gastos.groupby("descricao")["valor"].agg(["count", "sum"])
+                          .sort_values("sum", ascending=False).head(10).reset_index())
+                locais.columns = ["Local", "Vezes", "Total"]
+                st.dataframe(locais.style.format({"Total": brl}), hide_index=True, width="stretch")
+
+            if not gastos.empty and not anterior.empty:
+                st.subheader("Comparação com o mês anterior")
+                comp = pd.DataFrame({
+                    "Mês anterior": anterior.groupby("Categoria")["valor"].sum(),
+                    "Este mês": gastos.groupby("Categoria")["valor"].sum(),
+                }).fillna(0)
+                comp["Diferença"] = comp["Este mês"] - comp["Mês anterior"]
+                st.dataframe(comp.sort_values("Diferença", ascending=False).style.format(brl),
+                             width="stretch")
+
             st.subheader("Lançamentos")
             tabela = df[["data_transacao", "descricao", "valor", "tipo", "Categoria", "Conta", "Quem", "escopo"]].copy()
             tabela.columns = ["Data", "Descrição", "Valor", "Tipo", "Categoria", "Conta", "Quem", "Escopo"]
@@ -102,6 +213,22 @@ with aba_resumo:
                 tabela.style.format({"Valor": brl, "Data": lambda d: d.strftime("%d/%m/%Y")}),
                 hide_index=True, width="stretch",
             )
+
+            with st.expander("Excluir lançamentos"):
+                st.caption("Mostra o mês e a visão escolhidos acima.")
+                opcoes = {
+                    r["id"]: f'{r["data_transacao"]:%d/%m} · {r["descricao"]} · {brl(r["valor"])} · {r["Conta"]}'
+                    for _, r in df.iterrows()
+                }
+                n_del = st.session_state.get("n_del", 0)
+                apagar = st.multiselect("Lançamentos", list(opcoes), format_func=opcoes.get,
+                                        placeholder="Digite para procurar", key=f"del_{n_del}")
+                certeza = st.checkbox("Confirmo a exclusão (não dá para desfazer)", key=f"ok_{n_del}")
+                if st.button("Excluir", disabled=not (apagar and certeza)):
+                    supabase.table("transacoes").delete().in_("id", apagar).execute()
+                    st.session_state["n_del"] = n_del + 1
+                    st.session_state["aviso"] = f"{len(apagar)} lançamento(s) excluído(s)."
+                    st.rerun()
 
 # ---------- NOVO LANÇAMENTO ----------
 with aba_lancar:
@@ -155,6 +282,107 @@ with aba_lancar:
                     st.session_state["n_form"] = n + 1
                     st.session_state["aviso"] = "Lançamento salvo."
                     st.rerun()
+
+# ---------- IMPORTAR EXTRATO ----------
+with aba_importar:
+    st.caption("Extrato de conta corrente do Banco do Brasil (CSV)")
+
+    existentes = {(simples(c["nome"]), c["tipo"]) for c in categorias_data}
+    faltam = [(nome, tipo) for nome, tipo, _, no_nome in REGRAS
+              if not any(t == tipo and re.search(no_nome, n) for n, t in existentes)]
+    with st.expander("Categorias"):
+        if faltam:
+            st.write("Sugeridas que faltam: " + ", ".join(n for n, _ in faltam))
+            if st.button("Criar as sugeridas"):
+                supabase.table("categorias").insert(
+                    [{"nome": n, "tipo": t} for n, t in faltam]).execute()
+                st.rerun()
+        with st.form("form_categoria", clear_on_submit=True):
+            nova = st.text_input("Nova categoria")
+            tipo_nova = st.selectbox("Tipo da categoria", ["Despesa", "Receita"])
+            if st.form_submit_button("Criar") and nova.strip():
+                if (simples(nova), tipo_nova) in existentes:
+                    st.error("Essa categoria já existe.")
+                else:
+                    supabase.table("categorias").insert(
+                        {"nome": nova.strip(), "tipo": tipo_nova}).execute()
+                    st.rerun()
+
+    if not mapa_contas or not mapa_usuarios:
+        st.warning("Cadastre uma conta antes de importar.")
+    else:
+        nomes = list(mapa_contas)
+        padrao = next((i for i, n in enumerate(nomes) if simples(n) == "BANCO DO BRASIL"), 0)
+        conta_imp = st.selectbox("Conta do extrato", nomes, index=padrao)
+        col_q, col_e = st.columns(2)
+        quem_imp = col_q.selectbox("Titular do extrato", list(mapa_usuarios))
+        escopo_imp = col_e.selectbox("Escopo dos lançamentos", ["Casa/Compartilhado", "Individual"])
+        arquivo = st.file_uploader("Arquivo CSV", type="csv",
+                                   key=f"arq_{st.session_state.get('n_imp', 0)}")
+
+        linhas = []
+        if arquivo:
+            try:
+                linhas = ler_extrato_bb(arquivo.getvalue(), list(mapa_usuarios))
+            except (ValueError, KeyError) as erro:
+                st.error(f"Não consegui ler o arquivo. {erro}")
+
+        if linhas:
+            id_cat = {c["id"]: c["nome"] for c in categorias_data}
+            historico = {}
+            for t in reversed(transacoes_data):  # o mais recente prevalece
+                if t.get("categoria_id") in id_cat:
+                    historico[(simples(t["descricao"]), t["tipo"])] = id_cat[t["categoria_id"]]
+            ja = Counter((str(t["data_transacao"])[:10], round(float(t["valor"]), 2), t["tipo"])
+                         for t in transacoes_data if t["conta_id"] == mapa_contas[conta_imp])
+
+            tabela = []
+            for l in linhas:
+                k = (str(l["data"]), round(l["valor"], 2), l["tipo"])
+                obs = l["obs"]
+                if ja[k] > 0:
+                    ja[k] -= 1
+                    obs = "Já lançado?"
+                tabela.append({"Importar": not obs, "Data": l["data"], "Descrição": l["descricao"],
+                               "Valor": l["valor"], "Tipo": l["tipo"],
+                               "Categoria": sugerir_categoria(l, categorias_data, historico),
+                               "Observação": obs})
+
+            st.write("Confira e escolha a categoria de cada linha marcada.")
+            editada = st.data_editor(
+                pd.DataFrame(tabela), hide_index=True, width="stretch",
+                key=f"ed_{arquivo.file_id}_{mapa_contas[conta_imp]}",
+                disabled=["Data", "Descrição", "Valor", "Tipo", "Observação"],
+                column_config={
+                    "Data": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                    "Valor": st.column_config.NumberColumn("Valor (R$)", format="%.2f"),
+                    "Categoria": st.column_config.SelectboxColumn(
+                        options=sorted({c["nome"] for c in categorias_data})),
+                },
+            )
+
+            marcadas = editada[editada["Importar"]]
+            ids = {(c["nome"], c["tipo"]): c["id"] for c in categorias_data}
+            pendentes = sum((r["Categoria"], r["Tipo"]) not in ids for _, r in marcadas.iterrows())
+            total_d = marcadas.loc[marcadas["Tipo"] == "Despesa", "Valor"].sum()
+            total_r = marcadas.loc[marcadas["Tipo"] == "Receita", "Valor"].sum()
+            st.write(f"{len(marcadas)} marcadas · Despesas {brl(total_d)} · "
+                     f"Receitas {brl(total_r)}".replace("$", "\\$"))
+            if pendentes:
+                st.warning(f"Faltam {pendentes} linhas com categoria válida para o tipo (despesa ou receita).")
+
+            if st.button("Salvar importação", type="primary", width="stretch",
+                         disabled=bool(pendentes) or marcadas.empty):
+                supabase.table("transacoes").insert([{
+                    "descricao": r["Descrição"], "valor": float(r["Valor"]),
+                    "data_transacao": str(r["Data"])[:10], "tipo": r["Tipo"], "escopo": escopo_imp,
+                    "parcela_atual": 1, "total_parcelas": 1,
+                    "usuario_id": mapa_usuarios[quem_imp], "conta_id": mapa_contas[conta_imp],
+                    "categoria_id": ids[(r["Categoria"], r["Tipo"])],
+                } for _, r in marcadas.iterrows()]).execute()
+                st.session_state["n_imp"] = st.session_state.get("n_imp", 0) + 1
+                st.session_state["aviso"] = f"{len(marcadas)} lançamentos importados."
+                st.rerun()
 
 # ---------- CONTAS E CARTÕES ----------
 with aba_contas:
