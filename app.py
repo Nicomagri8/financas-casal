@@ -98,6 +98,35 @@ def ler_fatura(conteudo):
     return linhas
 
 
+def parcelas_futuras(transacoes):
+    """Calcula o que ainda falta pagar. Nada é gravado no banco."""
+    grupos = {}
+    for t in transacoes:
+        if t["tipo"] == "Despesa" and int(t.get("total_parcelas") or 1) > 1:
+            chave = (t["conta_id"], simples(t["descricao"]), int(t["total_parcelas"]),
+                     round(float(t["valor"]), 2))
+            grupos.setdefault(chave, []).append(t)
+
+    futuras = []
+    for (conta_id, _, total, valor), itens in grupos.items():
+        ultima = max(str(t["data_transacao"])[:10] for t in itens)
+        for t in itens:  # só o registro mais recente de cada compra
+            atual = int(t.get("parcela_atual") or 1)
+            if str(t["data_transacao"])[:10] != ultima or atual >= total:
+                continue
+            fim = pd.Timestamp(ultima) + pd.DateOffset(months=total - atual)
+            for k in range(1, total - atual + 1):
+                data = pd.Timestamp(ultima) + pd.DateOffset(months=k)
+                futuras.append({"compra": t["id"], "mes": data.strftime("%Y-%m"),
+                                "conta_id": conta_id, "descricao": t["descricao"], "valor": valor,
+                                "parcela": f"{atual + k}/{total}", "termina": fim.strftime("%Y-%m")})
+    return futuras
+
+
+def mes_br(mes):
+    return f"{mes[5:]}/{mes[:4]}"
+
+
 def sugerir_categoria(linha, categorias, historico):
     anterior = historico.get((simples(linha["descricao"]), linha["tipo"]))
     if anterior:
@@ -154,8 +183,8 @@ rotulos_contas = {
 mapa_contas = {rotulo: id_ for id_, rotulo in rotulos_contas.items()}
 transacoes_data = buscar_transacoes()
 
-aba_lancar, aba_importar, aba_resumo, aba_contas = st.tabs(
-    ["Novo lançamento", "Importar", "Resumo", "Contas e cartões"])
+aba_lancar, aba_importar, aba_resumo, aba_parcelas, aba_contas = st.tabs(
+    ["Novo lançamento", "Importar", "Resumo", "Parcelas", "Contas e cartões"])
 
 # ---------- RESUMO ----------
 with aba_resumo:
@@ -259,7 +288,7 @@ with aba_lancar:
                                       key=f"desc_{n}")
 
             col1, col2 = st.columns(2)
-            valor = col1.number_input("Valor (R$)", min_value=0.01, value=None, step=10.0,
+            valor = col1.number_input("Valor (R$) · se parcelado, o de cada parcela", min_value=0.01, value=None, step=10.0,
                                       format="%.2f", placeholder="0,00", key=f"valor_{n}")
             data_transacao = col2.date_input("Data", value=hoje, format="DD/MM/YYYY")
 
@@ -415,6 +444,45 @@ with aba_importar:
                 st.session_state["n_imp"] = st.session_state.get("n_imp", 0) + 1
                 st.session_state["aviso"] = f"{len(marcadas)} lançamentos importados."
                 st.rerun()
+
+# ---------- PARCELAS FUTURAS ----------
+with aba_parcelas:
+    mes_hoje = hoje.strftime("%Y-%m")
+    futuras = [f for f in parcelas_futuras(transacoes_data) if f["mes"] >= mes_hoje]
+    if not futuras:
+        st.info("Nenhuma parcela futura. Importe uma fatura ou lance uma compra parcelada.")
+    else:
+        fut = pd.DataFrame(futuras)
+        fut["Cartão"] = fut["conta_id"].map(rotulos_contas)
+        cartao = st.selectbox("Cartão ou conta", ["Todos"] + sorted(fut["Cartão"].unique()))
+        if cartao != "Todos":
+            fut = fut[fut["Cartão"] == cartao]
+
+        por_mes = fut.groupby("mes")["valor"].sum()
+        c1, c2 = st.columns(2)
+        c1.metric("Ainda falta pagar", brl(fut["valor"].sum()), border=True)
+        c2.metric(f"Parcelas de {mes_br(por_mes.index[0])}", brl(por_mes.iloc[0]), border=True)
+
+        st.subheader("Já comprometido por mês")
+        for mes_f, total_f in por_mes.items():
+            texto = f"{mes_br(mes_f)}: {brl(total_f)}".replace("$", "\\$")
+            st.progress(float(total_f / por_mes.max()), text=texto)
+
+        st.subheader("Quando cada compra termina")
+        compras = (fut.groupby(["compra", "descricao", "Cartão", "valor", "termina"])
+                   .agg(faltam=("mes", "size"), restante=("valor", "sum"), proxima=("parcela", "first"))
+                   .reset_index().sort_values(["termina", "descricao"]))
+        compras["termina"] = compras["termina"].map(mes_br)
+        compras = compras[["descricao", "Cartão", "proxima", "valor", "faltam", "restante", "termina"]]
+        compras.columns = ["Compra", "Cartão", "Próxima", "Parcela (R$)", "Faltam", "Restante", "Última em"]
+        st.dataframe(compras.style.format({"Parcela (R$)": brl, "Restante": brl}),
+                     hide_index=True, width="stretch")
+
+        st.subheader("Detalhe de um mês")
+        mes_det = st.selectbox("Mês da parcela", list(por_mes.index), format_func=mes_br)
+        det = fut[fut["mes"] == mes_det][["descricao", "Cartão", "parcela", "valor"]].copy()
+        det.columns = ["Compra", "Cartão", "Parcela", "Valor"]
+        st.dataframe(det.style.format({"Valor": brl}), hide_index=True, width="stretch")
 
 # ---------- CONTAS E CARTÕES ----------
 with aba_contas:
