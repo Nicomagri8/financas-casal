@@ -35,11 +35,11 @@ def simples(texto):
 
 # (nome sugerido, tipo, palavras no extrato, palavras no nome da categoria)
 REGRAS = [
-    ("Alimentação / Mercado", "Despesa", r"PAES|HORTIFRUTI|\bCOOP\b|MERCADO\b|MINIMERCADO|PESCA|PASTELARIA|CHURROS", r"ALIMENT|MERCADO"),
-    ("Transporte", "Despesa", r"POSTO|AUTOPASS|ESTACIONAMENTO|\bUBER\b", r"TRANSP|COMBUST"),
-    ("Saúde / Farmácia", "Despesa", r"DROGA|FARMA", r"SAUDE|FARM"),
+    ("Alimentação / Mercado", "Despesa", r"PAES|HORTIFRUTI|ASSAI|ATACAD|ACOUGUE|DIA BRASIL|SORVETE|\bCOOP\b|MERCADO\b|MINIMERCADO|PESCA|PASTELARIA|CHURROS", r"ALIMENT|MERCADO"),
+    ("Transporte", "Despesa", r"POSTO|AUTOPASS|ESTACIONAMENTO|UBER", r"TRANSP|COMBUST"),
+    ("Saúde / Farmácia", "Despesa", r"DROGA|FARMA|LABORATORIO", r"SAUDE|FARM"),
     ("Moradia / Contas da casa", "Despesa", r"CONDOMINIO|\bENEL\b|COMPANHIA DE GAS|TELEFONICA|\bTIM S", r"MORADIA|CASA|CONTAS"),
-    ("Educação", "Despesa", r"FUNIBER|ESCOLA|FACULDADE", r"EDUCA"),
+    ("Educação", "Despesa", r"FUNIBER|ESCOLA|FACULDADE|CURSOS", r"EDUCA"),
     ("Tarifas bancárias", "Despesa", r"TARIFA", r"TARIFA|BANC"),
     ("Outros", "Despesa", r"(?!)", r"OUTROS"),
     ("Salário", "Receita", r"PROVENTOS|SALARIO", r"SALARIO|PROVENTO"),
@@ -81,6 +81,20 @@ def ler_extrato_bb(conteudo, nomes_usuarios):
         linhas.append({"data": data, "descricao": nome.strip(), "valor": abs(valor),
                        "tipo": "Receita" if valor > 0 else "Despesa",
                        "texto": f"{lancamento} {nome}", "obs": obs})
+    return linhas
+
+
+def ler_fatura(conteudo):
+    """Lê o CSV de fatura de cartão. Cada compra entra no mês do vencimento."""
+    leitor = csv.DictReader(io.StringIO(conteudo.decode("utf-8-sig")), delimiter=";")
+    linhas = []
+    for r in leitor:
+        atual, total = (r["Parcela"] or "1/1").split("/")
+        linhas.append({"data": datetime.strptime(r["Vencimento"], "%d/%m/%Y").date(),
+                       "descricao": r["Descricao"], "tipo": "Despesa", "texto": r["Descricao"],
+                       "valor": float(r["Valor"].replace(".", "").replace(",", ".")), "obs": "",
+                       "parcela": int(atual), "parcelas": int(total),
+                       "banco": r["Banco"], "titular": r["Titular"]})
     return linhas
 
 
@@ -285,7 +299,7 @@ with aba_lancar:
 
 # ---------- IMPORTAR EXTRATO ----------
 with aba_importar:
-    st.caption("Extrato de conta corrente do Banco do Brasil (CSV)")
+    st.caption("Extrato do Banco do Brasil ou fatura de cartão (CSV)")
 
     existentes = {(simples(c["nome"]), c["tipo"]) for c in categorias_data}
     faltam = [(nome, tipo) for nome, tipo, _, no_nome in REGRAS
@@ -313,7 +327,7 @@ with aba_importar:
     else:
         nomes = list(mapa_contas)
         padrao = next((i for i, n in enumerate(nomes) if simples(n) == "BANCO DO BRASIL"), 0)
-        conta_imp = st.selectbox("Conta do extrato", nomes, index=padrao)
+        conta_imp = st.selectbox("Conta do extrato (ignorado para fatura)", nomes, index=padrao)
         col_q, col_e = st.columns(2)
         quem_imp = col_q.selectbox("Titular do extrato", list(mapa_usuarios))
         escopo_imp = col_e.selectbox("Escopo dos lançamentos", ["Casa/Compartilhado", "Individual"])
@@ -323,8 +337,25 @@ with aba_importar:
         linhas = []
         if arquivo:
             try:
-                linhas = ler_extrato_bb(arquivo.getvalue(), list(mapa_usuarios))
+                bruto = arquivo.getvalue()
+                if bruto.lstrip(b"\xef\xbb\xbf").startswith(b"Vencimento;"):
+                    linhas = ler_fatura(bruto)
+                    for l in linhas:  # escolhe o cartão e a pessoa pelo titular
+                        pessoa = next((u for u in usuarios_data
+                                       if simples(u["nome"]).startswith(simples(l["titular"]))), None)
+                        cartao = next((c for c in contas_data if pessoa
+                                       and c.get("dono_id") == pessoa["id"]
+                                       and c["tipo"] == "Cartão de Crédito"
+                                       and simples(l["banco"]) in simples(c["nome"])), None)
+                        if not cartao:
+                            raise ValueError(f'Cadastre o cartão {l["banco"]} de {l["titular"]}.')
+                        l["conta_id"], l["usuario_id"] = cartao["id"], pessoa["id"]
+                else:
+                    linhas = ler_extrato_bb(bruto, list(mapa_usuarios))
+                    for l in linhas:
+                        l["conta_id"], l["usuario_id"] = mapa_contas[conta_imp], mapa_usuarios[quem_imp]
             except (ValueError, KeyError) as erro:
+                linhas = []
                 st.error(f"Não consegui ler o arquivo. {erro}")
 
         if linhas:
@@ -333,12 +364,12 @@ with aba_importar:
             for t in reversed(transacoes_data):  # o mais recente prevalece
                 if t.get("categoria_id") in id_cat:
                     historico[(simples(t["descricao"]), t["tipo"])] = id_cat[t["categoria_id"]]
-            ja = Counter((str(t["data_transacao"])[:10], round(float(t["valor"]), 2), t["tipo"])
-                         for t in transacoes_data if t["conta_id"] == mapa_contas[conta_imp])
+            ja = Counter((t["conta_id"], str(t["data_transacao"])[:10],
+                          round(float(t["valor"]), 2), t["tipo"]) for t in transacoes_data)
 
             tabela = []
             for l in linhas:
-                k = (str(l["data"]), round(l["valor"], 2), l["tipo"])
+                k = (l["conta_id"], str(l["data"]), round(l["valor"], 2), l["tipo"])
                 obs = l["obs"]
                 if ja[k] > 0:
                     ja[k] -= 1
@@ -346,13 +377,13 @@ with aba_importar:
                 tabela.append({"Importar": not obs, "Data": l["data"], "Descrição": l["descricao"],
                                "Valor": l["valor"], "Tipo": l["tipo"],
                                "Categoria": sugerir_categoria(l, categorias_data, historico),
-                               "Observação": obs})
+                               "Conta": rotulos_contas[l["conta_id"]], "Observação": obs})
 
             st.write("Confira e escolha a categoria de cada linha marcada.")
             editada = st.data_editor(
                 pd.DataFrame(tabela), hide_index=True, width="stretch",
-                key=f"ed_{arquivo.file_id}_{mapa_contas[conta_imp]}",
-                disabled=["Data", "Descrição", "Valor", "Tipo", "Observação"],
+                key=f"ed_{arquivo.file_id}_{linhas[0]['conta_id']}",
+                disabled=["Data", "Descrição", "Valor", "Tipo", "Conta", "Observação"],
                 column_config={
                     "Data": st.column_config.DateColumn(format="DD/MM/YYYY"),
                     "Valor": st.column_config.NumberColumn("Valor (R$)", format="%.2f"),
@@ -376,10 +407,11 @@ with aba_importar:
                 supabase.table("transacoes").insert([{
                     "descricao": r["Descrição"], "valor": float(r["Valor"]),
                     "data_transacao": str(r["Data"])[:10], "tipo": r["Tipo"], "escopo": escopo_imp,
-                    "parcela_atual": 1, "total_parcelas": 1,
-                    "usuario_id": mapa_usuarios[quem_imp], "conta_id": mapa_contas[conta_imp],
+                    "parcela_atual": linhas[i].get("parcela", 1),
+                    "total_parcelas": linhas[i].get("parcelas", 1),
+                    "usuario_id": linhas[i]["usuario_id"], "conta_id": linhas[i]["conta_id"],
                     "categoria_id": ids[(r["Categoria"], r["Tipo"])],
-                } for _, r in marcadas.iterrows()]).execute()
+                } for i, r in marcadas.iterrows()]).execute()
                 st.session_state["n_imp"] = st.session_state.get("n_imp", 0) + 1
                 st.session_state["aviso"] = f"{len(marcadas)} lançamentos importados."
                 st.rerun()
